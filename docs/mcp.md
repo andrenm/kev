@@ -44,21 +44,31 @@ leave it off until a client actually speaks the new spec.
 Environment: `KEV_BASE_URL` (upstream, default `http://127.0.0.1:8008`), `KEV_API_KEY` (Bearer for `kev.serve`,
 matching its own `KEV_API_KEY`), `KEV_MODEL` (default `kev-latest`), `KEV_TIMEOUT_S` (default 120),
 `KEV_MCP_TOKEN` (auth on the MCP endpoint itself), `KEV_VERIFIER_FILE` (enforcement-switch file, default
-`~/.kev/verifier_enabled`), `KEV_AUTOSTART_D1` (opt-in: `1` lets inference tools start the local d1 on-demand
-proxy when the loopback upstream is completely absent), `KEV_AUTOSTART_D1_CMD`/`KEV_AUTOSTART_D1_CWD` (override
-the auto-detected sibling `../d1/kev_ondemand.py` command).
+`~/.kev/verifier_enabled`), `KEV_MODELDECK_AUTOSTART_PROFILE` (opt-in ModelDeck profile id: when the loopback
+upstream is completely absent, inference tools ask the local ModelDeck control plane to mount that profile instead of
+spawning anything themselves), and `KEV_MODELDECK_CONTROL_FILE` (optional override for ModelDeck's
+`router-control.json`; the default is `%LOCALAPPDATA%\ModelDeck\router-control.json` on Windows and
+`~/.local/share/ModelDeck/router-control.json` elsewhere). The legacy `KEV_AUTOSTART_D1`/`KEV_AUTOSTART_D1_CMD`/
+`KEV_AUTOSTART_D1_CWD` direct-spawn path was removed: those variables now have no effect, and the MCP never starts
+or kills a verifier process itself.
 
-With `KEV_AUTOSTART_D1=1`, verification calls fail fast with a structured `mount_pending` response while d1-2B is
+With autostart enabled, verification calls fail fast with a structured `mount_pending` response while the verifier is
 cold or loading instead of blocking for the whole model load or returning an opaque connection error. The response
 says the verification was not run and suggests retrying in about 10 seconds; once the backend is hot the same tool
-call executes normally. The autostart is deliberately opt-in because it starts a local process and can allocate GPU
-memory. It only applies to a loopback upstream on the proxy port, and it refuses to spawn a second copy when a
-`kev.serve`/`d1_serve`/`kev_ondemand` python process already appears to be starting.
+call executes normally. ModelDeck-mediated autostart sends only a known profile id to `/router/v1/mount` — never a
+command line — so the spawned process remains owned, visible and rate-limited by ModelDeck. If the control plane is
+unavailable or rejects the mount, the MCP returns that error explicitly rather than falling back to an unmanaged
+spawn. Autostart only applies to a loopback upstream on the canonical verifier port, and it refuses to mount a second
+copy when a `kev.serve`/`d1_serve`/`kev_ondemand` python process already appears to be starting. If a verifier is
+already serving on the upstream, the MCP uses it rather than replacing it with the configured autostart target.
 
 Note: `uv sync` prunes packages outside the lockfile, so it removes the manually-installed
 `flash-linear-attention`/`triton-windows` that the fused Qwen3.5 kernels need on CUDA. After a sync, reinstall
 them once: `uv pip install "flash-linear-attention==0.5.2" "triton-windows"`. The serving default still works
 without them, just slower (unfused path).
+
+`GET /healthz` reports the configured upstream plus `modeldeck_autostart_profile` (`null` when autostart is off), so
+operations can verify which target a running MCP process actually materialized at startup.
 
 ## Register It In A Client
 

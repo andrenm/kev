@@ -173,6 +173,7 @@ Title Case sections, API tables, Authors + License); model cards are formal.
   the playground proxies :8009)
   - TypeSafe-compatible: `POST /v1/systemone`, `GET /v1/models` (model cards for `kev-latest` and `jev-latest`, plus device, dtype, temperature and prefix-cache stats), an `x-typesafe-request-id` header on every response, and bearer auth when `KEV_API_KEY` is set (unset = open server).
   - SDK: `TypeSafeClient(api_key="local", base_url="http://127.0.0.1:8009", model="kev-latest")`
+  - MCP: `uv run --extra serve --extra mcp python -m kev.mcp_server --port 8009` serves `kev_verify`/`kev_choose`/`kev_score`/`kev_ask`/`kev_status` to any local MCP client at `http://127.0.0.1:8009/mcp` (Streamable HTTP default, `--transport stdio|sse` too; thin client over `KEV_BASE_URL`, no GPU; `KEV_MCP_TOKEN` adds Bearer auth on the MCP endpoint). Docs: docs/mcp.md, tests/test_mcp_server.py (`-m server` for the live round-trip).
   - CUDA: bf16, fused kernels and CUDA graphs by default (`LoadOptions.fused` / `LoadOptions.cuda_graphs`, `KEV_FUSED=0` / `KEV_CUDA_GRAPHS=0` to decline; fused only when fla 0.5.2 is installed, `checkpoint.fused_available`, not in the serve extra). A server pass was
     kernel-launch bound (~60 ms on an H100 at any length). `kev/fused_qwen35.py` rewrites the merged Qwen3.5 layers with fla Triton kernels
     (it needs fla 0.5.2 exactly, pinned in the images, and refuses others: it patches fla's NB-keyed kernel launches; a pass continuing a

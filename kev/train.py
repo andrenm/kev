@@ -10,7 +10,11 @@ whole backbone instead (kev.full_ft: bf16 weights, fp32 masters; several GPUs th
 Batch size is small (variable-length records with custom masks) and gradients are accumulated over --accum micro-batches
 (per rank: a step sees accum x batch x world size records).
 """
-import argparse, contextlib, json, math, os, random, resource, shutil, sys, time
+import argparse, contextlib, json, math, os, random, shutil, sys, time
+try:
+    import resource
+except ImportError:   # Windows: peak_rss_bytes falls back to 0 below
+    resource = None
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -532,7 +536,7 @@ def main():
                "optimizer_steps": step, "forward_tokens": round(tokens_seen), "step_seconds": step_seconds, "optimizer_seconds": optimizer_seconds, "resume_seconds": resume_seconds, "resume_write_seconds": writer.seconds if writer else [], "world_size": world,
                "grad_norm": grad_norm_summary(grad_norms),
                "weights": meta.weights, "peak_device_bytes": peak_mem, "device": dev, "dtype": a.dtype, "batch": a.batch,
-               "peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)})
+               "peak_rss_bytes": (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (1 if sys.platform == "darwin" else 1024)) if resource else 0})
     print("saved", a.out, flush=True)
 
 

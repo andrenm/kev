@@ -369,6 +369,20 @@ If the candidate passes, the panel gates of pilot 1 are read (a temperature refi
 
 In the RL rows the outcomes and asks (1.0) are identical to the warm-up's. The sampled training return oscillated between 0.07 and 0.62 with no trend. KL to the warm-up policy was 0.6-0.7 nats and step entropy fell to 0.02-0.12. RL sharpened the demonstrated behaviour (ask one source, repeat it) instead of discovering the Bayes policy (ceiling 0.658). Sharpening without a behaviour change is exactly the calibration failure the guards were for: answer ECE and belief error both roughly doubled, failing the rule. Stopped at iteration ~50 (~$7; ~$20 across pilots 1-3); no panel read. Reading: sampled deviations from a cloned deterministic heuristic rarely reach a better complete behaviour (ask again, then answer the posterior argmax) within a group of 8, so the most consistent gradient is towards the demo itself.
 
+### RL pilot 4 - the verifier teaches (registered 2026-10-06T00:15Z, before any training or read)
+
+**Why.** Pilots 2-3 frame a choice: warm-up demonstrations alone can reach an env's ceiling (pilot 2), and sampled deviations from a cloned deterministic heuristic do not reach a better behaviour within a group (pilot 3). The "verifiable agent loops" recipe says the fix is a denser verifiable signal, not a stronger model — corroborated independently in the LocalAgents CrewAI pipeline, where a 9-attempt stuck loop only progressed once steps were executed and verified deterministically outside the agent (scaffold/build run by the harness, reported as evidence).
+
+**Arms** (`kev.envs.Sources`, Kev-4B@139fdd94, 1×H100): (a) `rl4-oracle`: `--warmup_policy oracle` — BC on the Bayes-optimal verifier instead of the demo heuristic; tests whether verifier-generated demonstrations close the 0.35 headroom without RL. (b) `rl4-oracle-shaped`: (a) + `--shaping 0.95` — per-step γV(s′)−V(s) from `Sources._value`. (c) `rl4-oracle-belief`: (a) + `--belief_kl 0.5` — KL(env posterior ‖ renormalised answer confidence) at answer steps, supervising the belief that drifted in pilot 3. (d) optional attribution `rl4-demo-shaped`: demo-BC + shaping, isolating shaping from oracle.
+
+**Rule**, read against each arm's own warm-up on the same 400 held-out episodes, greedy and paired by episode:
+- oracle-BC must reach ≥ 0.60 mean return (ceiling 0.675, demo-BC 0.33) — the headline claim.
+- RL on top of any arm: bootstrap lower bound of return gain > 0.
+- `belief_error` and answer-step ECE ≤ the arm's warm-up + 0.02.
+- Collapse fails the arm: escalated > 0.9, or step entropy < 0.05.
+
+**Budget**: ~$12 per arm of RL training, ~$10 reads; cap $40 accumulated across pilots 1-4 (~$20 so far). If (a) alone closes the gap, the result is bigger than this env: "verifier-generated demonstrations" is the recipe for Kev agent loops wherever the environment knows the optimum, and RL is reserved for where it does not.
+
 ## Next
 
 Goals and open questions, not registered rounds; each becomes a spec and a PLAN section before it runs.

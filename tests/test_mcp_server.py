@@ -115,7 +115,7 @@ def test_systemone_cold_ondemand_returns_mount_pending_and_wakes(monkeypatch):
         if path == "/ondemand/wake":
             return {"ok": True, "data": {"ondemand": {"backend": "starting"}}}
         return {"ok": True, "data": {"answers": {}}}
-    monkeypatch.setattr(mcp_server, "AUTOSTART_D1", True)
+    monkeypatch.setattr(mcp_server, "MODELDECK_AUTOSTART_PROFILE", "kev-4b")
     monkeypatch.setattr(mcp_server, "_call", fake_call)
 
     r = run(mcp_server._systemone("ctx", {"q": {"type": "noul"}}))
@@ -133,7 +133,7 @@ def test_systemone_starting_ondemand_returns_pending_without_second_wake(monkeyp
         if path == "/v1/models":
             return {"ok": True, "data": {"ondemand": {"backend": "starting"}}}
         return {"ok": True, "data": {"answers": {}}}
-    monkeypatch.setattr(mcp_server, "AUTOSTART_D1", True)
+    monkeypatch.setattr(mcp_server, "MODELDECK_AUTOSTART_PROFILE", "kev-4b")
     monkeypatch.setattr(mcp_server, "_call", fake_call)
 
     r = run(mcp_server._systemone("ctx", {"q": {"type": "noul"}}))
@@ -143,37 +143,143 @@ def test_systemone_starting_ondemand_returns_pending_without_second_wake(monkeyp
     assert ("POST", "/v1/systemone") not in calls
 
 
-def test_systemone_unreachable_autostarts_proxy_then_reports_pending(monkeypatch):
+def test_systemone_unreachable_modeldeck_mounts_selected_profile(monkeypatch):
+    async def fake_call(method, path, body=None, timeout=None):
+        if path == "/v1/models":
+            return {"ok": False, "error": "kev server not reachable at http://127.0.0.1:8008 (ConnectError)"}
+        return {"ok": True, "data": {"answers": {}}}
+    mounts = []
+    async def fake_mount(profile):
+        mounts.append(profile)
+        return {"ok": True, "decision": "loading", "state": "Starting", "reason": "mount-iniciado"}
+    monkeypatch.setattr(mcp_server, "MODELDECK_AUTOSTART_PROFILE", "kev-4b")
+    monkeypatch.setattr(mcp_server, "_call", fake_call)
+    monkeypatch.setattr(mcp_server, "_serve_processes_starting", lambda: False)
+    monkeypatch.setattr(mcp_server, "_request_modeldeck_mount", fake_mount)
+
+    r = run(mcp_server._systemone("ctx", {"q": {"type": "noul"}}))
+
+    assert mounts == ["kev-4b"]
+    assert r["mount_pending"] is True and r["autostarted"] is True
+    assert r["profile"] == "kev-4b" and r["model"] == "kev-4b"
+    assert r["modeldeck_decision"] == "loading"
+    assert "ModelDeck is mounting kev-4b" in r["error"]
+
+
+def test_modeldeck_mount_failure_is_actionable_error_not_pending(monkeypatch):
+    async def fake_call(method, path, body=None, timeout=None):
+        return {"ok": False, "error": "kev server not reachable at http://127.0.0.1:8008 (ConnectError)"}
+    async def fake_mount(profile):
+        return {"ok": False, "error": "ModelDeck could not mount kev-4b (blocked-vram: sem VRAM)"}
+    monkeypatch.setattr(mcp_server, "MODELDECK_AUTOSTART_PROFILE", "kev-4b")
+    monkeypatch.setattr(mcp_server, "_call", fake_call)
+    monkeypatch.setattr(mcp_server, "_serve_processes_starting", lambda: False)
+    monkeypatch.setattr(mcp_server, "_request_modeldeck_mount", fake_mount)
+
+    r = run(mcp_server._systemone("ctx", {"q": {"type": "noul"}}))
+
+    assert r["ok"] is False and "blocked-vram" in r["error"] and "mount_pending" not in r
+
+
+def test_reachable_verifier_is_used_without_modeldeck_mount(monkeypatch):
     calls = []
     async def fake_call(method, path, body=None, timeout=None):
         calls.append((method, path))
         if path == "/v1/models":
-            return {"ok": False, "error": "kev server not reachable at http://127.0.0.1:8008 (ConnectError)"}
-        if path == "/healthz":
-            return {"ok": True, "data": {"ok": True}}
-        if path == "/ondemand/wake":
-            return {"ok": True, "data": {"ok": True}}
-        return {"ok": True, "data": {"answers": {}}}
-    spec = {"cmd": ["python", "kev_ondemand.py"], "cwd": "d1", "log": None}
-    spawned = []
-    monkeypatch.setattr(mcp_server, "AUTOSTART_D1", True)
+            return {"ok": True, "data": {"models": [{"name": "kev-latest", "run": "jaredpalmer/kev-9b"}]}}
+        if path == "/v1/systemone":
+            return {"ok": True, "data": {"answers": {}}}
+        return {"ok": True, "data": {}}
+    async def forbidden_mount(profile):
+        raise AssertionError("must not mount when a verifier is already serving")
+    monkeypatch.setattr(mcp_server, "MODELDECK_AUTOSTART_PROFILE", "kev-4b")
     monkeypatch.setattr(mcp_server, "_call", fake_call)
-    monkeypatch.setattr(mcp_server, "_serve_processes_starting", lambda: False)
-    monkeypatch.setattr(mcp_server, "autostart_spec", lambda: spec)
-    monkeypatch.setattr(mcp_server, "_spawn_autostart", lambda s: spawned.append(s) or None)
+    monkeypatch.setattr(mcp_server, "_request_modeldeck_mount", forbidden_mount)
 
     r = run(mcp_server._systemone("ctx", {"q": {"type": "noul"}}))
 
-    assert spawned == [spec]
-    assert r["mount_pending"] is True and r["autostarted"] is True
-    assert ("POST", "/ondemand/wake") in calls
+    assert r["ok"] is True and ("POST", "/v1/systemone") in calls
+
+
+def test_foreign_json_upstream_is_not_treated_as_verifier(monkeypatch):
+    calls = []
+    async def fake_call(method, path, body=None, timeout=None):
+        calls.append((method, path))
+        if path == "/v1/models":
+            return {"ok": True, "data": {"models": [{"id": "generic-openai-model"}]}}
+        return {"ok": True, "data": {"answers": {}}}
+    monkeypatch.setattr(mcp_server, "MODELDECK_AUTOSTART_PROFILE", "kev-4b")
+    monkeypatch.setattr(mcp_server, "_call", fake_call)
+
+    r = run(mcp_server._systemone("ctx", {"q": {"type": "noul"}}))
+
+    assert r["ok"] is False and "does not look like a kev verifier" in r["error"]
     assert ("POST", "/v1/systemone") not in calls
+
+
+class _ControlResponse:
+    def __init__(self, status_code, payload):
+        self.status_code = status_code
+        self._payload = payload
+        self.text = json.dumps(payload)
+
+    def json(self):
+        return self._payload
+
+
+def test_request_modeldeck_mount_posts_profile_with_control_token(monkeypatch):
+    seen = {}
+    async def fake_post(url, body, token):
+        seen.update(url=url, body=body, token=token)
+        return _ControlResponse(200, {"decision": "loading", "state": "Starting", "reason": "mount-iniciado"})
+    monkeypatch.setattr(mcp_server, "_load_modeldeck_control", lambda: {"port": 8097, "token": "test-token"})
+    monkeypatch.setattr(mcp_server, "_post_control_json", fake_post)
+
+    r = run(mcp_server._request_modeldeck_mount("kev-4b"))
+
+    assert r["ok"] is True and r["decision"] == "loading" and r["state"] == "Starting"
+    assert seen == {
+        "url": "http://127.0.0.1:8097/router/v1/mount",
+        "body": {"profileId": "kev-4b"},
+        "token": "test-token",
+    }
+
+
+def test_request_modeldeck_mount_maps_blocked_decision_to_error(monkeypatch):
+    async def fake_post(url, body, token):
+        return _ControlResponse(200, {"decision": "blocked-vram", "reason": "sem VRAM"})
+    monkeypatch.setattr(mcp_server, "_load_modeldeck_control", lambda: {"port": 8097, "token": "test-token"})
+    monkeypatch.setattr(mcp_server, "_post_control_json", fake_post)
+
+    r = run(mcp_server._request_modeldeck_mount("kev-9b"))
+
+    assert r["ok"] is False and "blocked-vram" in r["error"] and "sem VRAM" in r["error"]
+
+
+def test_request_modeldeck_mount_treats_cooldown_as_pending(monkeypatch):
+    async def fake_post(url, body, token):
+        return _ControlResponse(200, {"decision": "cooldown", "reason": "montagem tentada há pouco"})
+    monkeypatch.setattr(mcp_server, "_load_modeldeck_control", lambda: {"port": 8097, "token": "test-token"})
+    monkeypatch.setattr(mcp_server, "_post_control_json", fake_post)
+
+    r = run(mcp_server._request_modeldeck_mount("kev-4b"))
+
+    assert r["ok"] is True and r["decision"] == "cooldown"
+
+
+def test_load_modeldeck_control_rejects_invalid_shape(tmp_path, monkeypatch):
+    bad = tmp_path / "router-control.json"
+    bad.write_text(json.dumps({"port": 8097}), encoding="utf-8")
+    monkeypatch.setattr(mcp_server, "MODELDECK_CONTROL_FILE", str(bad))
+
+    with pytest.raises(ValueError, match="port/token"):
+        mcp_server._load_modeldeck_control()
 
 
 def test_systemone_unreachable_without_optin_preserves_plain_upstream_error(monkeypatch):
     async def fake_call(method, path, body=None, timeout=None):
         return {"ok": False, "error": "kev server not reachable at http://127.0.0.1:8008 (ConnectError)"}
-    monkeypatch.setattr(mcp_server, "AUTOSTART_D1", False)
+    monkeypatch.setattr(mcp_server, "MODELDECK_AUTOSTART_PROFILE", "")
     monkeypatch.setattr(mcp_server, "_call", fake_call)
 
     r = run(mcp_server._systemone("ctx", {"q": {"type": "noul"}}))
@@ -217,6 +323,14 @@ async def check_auth(header, path="/mcp", method="POST"):
     headers = [(b"authorization", header.encode())] if header else []
     await BearerAuth(app, "secret")({"type": "http", "path": path, "method": method, "headers": headers}, None, send)
     return sent[0]["status"] == 200
+
+
+def test_healthz_reports_configured_modeldeck_autostart_profile(monkeypatch):
+    monkeypatch.setattr(mcp_server, "MODELDECK_AUTOSTART_PROFILE", "kev-4b")
+
+    response = run(mcp_server.healthz(None))
+
+    assert b'"modeldeck_autostart_profile":"kev-4b"' in response.body
 
 
 def test_verifier_switch_file_semantics(tmp_path, monkeypatch):

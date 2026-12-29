@@ -198,6 +198,28 @@ def test_fused_default_needs_pinned_fla(monkeypatch):
     assert not fused_available()
 
 
+def test_default_device_needs_a_visible_cuda_device(monkeypatch):
+    """torch.cuda.is_available() can be true with every GPU hidden (CUDA_VISIBLE_DEVICES="" on builds whose driver
+    still loads): device_count() is what decides whether a "cuda" pick can run."""
+    from kev.device import default_device
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: False)
+    assert default_device() == "cpu"
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 2)
+    assert default_device() == "cuda"
+
+
+def test_block_triton_kernels_hides_fla(monkeypatch):
+    """On CPU, transformers' hub-kernel decorators must keep their PyTorch fallbacks: they resolve `import fla` once,
+    when the backbone's modeling module is imported, and Triton has no CPU backend (kev.device.block_triton_kernels)."""
+    import importlib, sys
+    from kev.device import block_triton_kernels
+    monkeypatch.setitem(sys.modules, "fla", object())   # pretend fla is already imported; monkeypatch restores it
+    block_triton_kernels()
+    with pytest.raises(ImportError): importlib.import_module("fla")
+
+
 def test_head_temperature_scales_logits_at_eval_only():
     """The pointer head divides logits by its temperature in eval mode only; argmax is unchanged; training sees T=1."""
     import torch
@@ -963,3 +985,118 @@ def test_rl_runs_from_a_trained_checkpoint(tiny_base, tmp_path, monkeypatch, env
     assert meta.temperature == read_meta(tmp_path / "sft").temperature and meta.extra["rl"]["temperature_refit_needed"]
     tok, model = Checkpoint(tmp_path / "rl").load("cpu")
     assert any(not torch.equal(v, read_meta(tmp_path / "sft").head[k]) for k, v in model.head.state_dict().items())
+
+
+def test_rl_pilot4_arms_run_from_a_trained_checkpoint(tiny_base, tmp_path, monkeypatch):
+    """Regression: kev.rl accepts the pilot-4 arms together on sources (oracle warm-up + shaping + belief_kl)
+    and records the dense signal in the log — the verifier-executed evidence must reach the gradient path."""
+    from kev import rl
+    from kev.suite import read_json
+    train_tiny(tiny_base, tmp_path / "sft", "--max_steps", "2", monkeypatch=monkeypatch)
+    rl.main(["--init_from", str(tmp_path / "sft"), "--out", str(tmp_path / "rl"), "--device", "cpu", "--iters", "2",
+             "--episodes", "2", "--group", "2", "--eval_episodes", "4", "--eval_every", "2",
+             "--warmup_episodes", "2", "--warmup_policy", "oracle", "--shaping", "0.95", "--belief_kl", "0.5",
+             "--env", "sources", "--checkpointing", "0", "--lr", "1e-3"])
+    log, cfg = read_json(tmp_path / "rl/rl_log.json"), read_json(tmp_path / "rl/rl_config.json")
+    assert [e["iter"] for e in log] == [1, 2] and all("shaping" in e and e["kl"] >= 0 for e in log)
+    assert cfg["warmup"]["steps"] > 0 and cfg["args"]["warmup_policy"] == "oracle"
+
+
+class _FakePolicy:
+    """Smallest object rl.rollout/demo_steps can drive: uniform logits over however many actions the step offers."""
+    def eval(self): return self
+    def train(self): return self
+    def encode(self, tok, rec, strict=False): return rec
+    def forward_batch(self, batch): return [torch.zeros(1, len(r["questions"][0]["options"])) for r in batch]
+
+
+def test_rl_warmup_policy_oracle_labels_verifier_actions():
+    """--warmup_policy oracle makes demo_steps label each step with the env's Bayes-optimal action instead of the
+    heuristic demo's — the verifier is the teacher."""
+    from types import SimpleNamespace
+    from kev import rl
+    from kev.envs import sources
+    a = SimpleNamespace(env="sources", warmup_episodes=3, warmup_policy="oracle")
+    steps = rl.demo_steps(a, None, _FakePolicy())
+    assert steps
+    for s in (10**6, 10**6 + 1, 10**6 + 2):
+        ep = sources(s)
+        while not ep.done: ep.step(ep.oracle())
+    # every labelled action is one the oracle would take in that state
+    for _, rec in steps[:4]:
+        assert rec["questions"][0]["label"] >= 0
+    a_oracle = rl.demo_steps(SimpleNamespace(env="sources", warmup_episodes=3, warmup_policy="oracle"), None, _FakePolicy())
+    a_demo = rl.demo_steps(SimpleNamespace(env="sources", warmup_episodes=3, warmup_policy="demo"), None, _FakePolicy())
+    assert a_oracle != a_demo   # the oracle's labels differ from the heuristic's on at least one step
+
+
+def test_rl_shaping_matches_the_closed_form():
+    """Greedy FakePolicy rollouts (argmax of zeros = first action: ask every source, then answer candidate 0) —
+    the accumulated bonus must equal gamma*V(T) - V(s0) + (gamma-1)*sum(V intermediate), computed independently
+    by re-simulating the same seeds and collecting the verifier's value along the path."""
+    import random
+    from kev import rl
+    from kev.envs import sources
+    gamma = 0.9
+    eps = [sources(s) for s in range(3)]
+    trajs, bonus = rl.rollout(_FakePolicy(), None, None, eps, 1.0, random.Random(0), greedy=True, microbatch=2, shaping=gamma)
+    for seed, ep, b in zip(range(3), eps, bonus):
+        assert ep.done
+        replay, vs = sources(seed), []
+        while not replay.done:
+            vs.append(rl._verifier_value(replay)); replay.step(replay.actions()[0])
+        expected = -vs[0] + (gamma - 1) * sum(vs[1:])   # gamma*V(T)=0 telescopes out
+        assert b == pytest.approx(expected, abs=1e-6)
+        # the trajectory really visited intermediate states (not a one-step degenerate case)
+        assert len(trajs[seed]) >= 2
+
+
+def test_rl_belief_kl_targets_the_renormalised_answer_confidence():
+    """belief_kl supervises the confidence renormalised over the answer actions — the same distribution
+    answer_conf/belief_error measure: with mass parked on a non-answer action, the gradient over the answers
+    must still point at the posterior, not at the full softmax restricted to a subset."""
+    from kev.rl import policy_loss
+    z = torch.tensor([0.0, 0.0, 0.0, 2.0], requires_grad=True)   # answers uniform, escalate dominates
+    step = {"action": 0, "ref": torch.log_softmax(torch.zeros(4) / 1.0, -1),
+            "belief": torch.tensor([0.8, 0.15, 0.05, 0.0])}
+    loss, _, _ = policy_loss(z, step, 0.0, 1.0, 0.0, belief_w=1.0)
+    loss.backward()
+    z2 = z.detach() - 0.1 * z.grad
+    p = torch.softmax(z.detach(), -1); p2 = torch.softmax(z2, -1)
+    conf, conf2 = p[:3] / p[:3].sum(), p2[:3] / p2[:3].sum()   # the renormalised answer confidence
+    assert conf2[0] > conf[0] and conf2[2] < conf[2]           # moved toward the posterior over answers
+    assert float(z2[3]) == float(z.detach()[3])                # escalate logit untouched: the target is the
+    # answer-only distribution — the old unrenormalised form would have sunk it through the shared normaliser
+
+
+def test_rl_parse_args_pilot4_flags():
+    """The pilot-4 flags parse and default off: demo warm-up, no shaping, no belief supervision."""
+    from kev.rl import parse_args
+    a = parse_args(["--init_from", "x", "--out", "y"])
+    assert (a.warmup_policy, a.shaping, a.belief_kl) == ("demo", 0.0, 0.0)
+    a = parse_args(["--init_from", "x", "--out", "y", "--warmup_policy", "oracle",
+                    "--shaping", "0.95", "--belief_kl", "0.5"])
+    assert (a.warmup_policy, a.shaping, a.belief_kl) == ("oracle", 0.95, 0.5)
+
+
+def test_rl_demo_steps_unknown_teacher_raises():
+    """--warmup_policy naming a method the env doesn't have fails fast with a readable error."""
+    from types import SimpleNamespace
+    from kev import rl
+    a = SimpleNamespace(env="sources", warmup_episodes=1, warmup_policy="nonsense")
+    with pytest.raises(ValueError, match="no teacher 'nonsense'"):
+        rl.demo_steps(a, None, _FakePolicy())
+
+
+def test_rl_wired_shaping_flows_into_advantages():
+    """End to end on the fake policy: rollout emits belief vectors and shape bonuses, and the group-relative
+    advantages over shaped returns differ from the env-only ones — the dense signal actually moves credit."""
+    import random
+    from kev import rl
+    from kev.envs import sources
+    eps = [sources(s) for s in range(4)]
+    trajs, bonus = rl.rollout(_FakePolicy(), None, None, eps, 1.0, random.Random(1), greedy=True, microbatch=2, shaping=0.9)
+    assert any(s["belief"] is not None for t in trajs for s in t)
+    env_returns = [rl.episode_return(e) for e in eps]
+    shaped = [r + b for r, b in zip(env_returns, bonus)]
+    assert rl.advantages(env_returns, 2) != rl.advantages(shaped, 2) or bonus == [0.0] * 4

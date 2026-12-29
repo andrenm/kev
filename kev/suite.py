@@ -1,6 +1,9 @@
 import argparse
 import copy
-import fcntl
+try:
+    import fcntl
+except ImportError:   # Windows: file_lock falls back to msvcrt.locking
+    fcntl = None
 import hashlib
 import json
 import os
@@ -89,7 +92,12 @@ def file_lock(path):
     orchestration only: one pull of a study (modal_app.pull_lock), one launch of an arm's reads (kev.rounds)."""
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     with Path(path).open("a", encoding=ENCODING) as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        if fcntl is not None:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        else:
+            import msvcrt   # Windows port: byte-range lock, same wait-for-exclusive semantics
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
         yield
 
 

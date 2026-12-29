@@ -6,10 +6,17 @@ Why not REINFORCE on single decisions: its reward is a proper score of one answe
 already minimises; sampling only adds variance. Here the reward is the episode's: which records Kev opened, whether it
 answered or escalated, and whether the answer was right. That credit assignment across steps is what SFT has no label for.
 
-Warm-up (--warmup_episodes): behaviour cloning on the env's demo trajectories from their own seed namespace, kev.train's loss
-on raw logits, so RL starts from a policy that sometimes wins (an SFT-only parent that rarely answers right collapses to
-escalating everything; RL pilot 1). The reference the KL anchors to is the policy as RL starts (after any warm-up): a
-snapshot of the trainable weights, swapped in for its forward passes.
+Warm-up (--warmup_episodes): behaviour cloning on trajectories of the env's --warmup_policy from their own seed
+namespace, kev.train's loss on raw logits, so RL starts from a policy that sometimes wins (an SFT-only parent that
+rarely answers right collapses to escalating everything; RL pilot 1). --warmup_policy oracle clones the env's verifier
+(the Bayes-optimal oracle where it exists) instead of the heuristic demo — the "verifier-generated demonstrations"
+arm: if BC on the verifier reaches the ceiling, RL only pays where the verifier does not know the optimum. The
+reference the KL anchors to is the policy as RL starts (after any warm-up): a snapshot of the trainable weights,
+swapped in for its forward passes.
+
+Verifier-dense signal (pilot 4): --shaping adds gamma*V(s') - V(s) per step from the env's exact value function
+(Sources._value); --belief_kl adds KL(env posterior || pi) over the answer actions at answer steps, so the belief the
+reward cannot see becomes a supervised target instead of something RL drifts away from (pilot 3's ECE doubling).
 
 Policy: Kev's served distribution over the step's actions, softmax(z / tau) with tau the parent's calibration temperature
 (unless --tau), so rollouts sample and the gradient moves the distribution that is actually served. Per iteration:
@@ -57,9 +64,12 @@ def parse_args(argv=None):
     ap.add_argument("--head_lr", type=float, default=0.0, help="pointer head learning rate; 0 = --lr")
     ap.add_argument("--kl_w", type=float, default=0.05, help="weight of KL(pi || pi_sft) per step")
     ap.add_argument("--tau", type=float, default=0.0, help="policy temperature; 0 = the parent's calibration temperature")
-    ap.add_argument("--warmup_episodes", type=int, default=0, help="episodes of the env's demo policy behaviour-cloned before RL")
+    ap.add_argument("--warmup_episodes", type=int, default=0, help="episodes of the env's --warmup_policy behaviour-cloned before RL")
+    ap.add_argument("--warmup_policy", choices=["demo", "oracle"], default="demo", help="teacher for the warm-up: the env's heuristic demo or its verifier (oracle) — oracle tests whether verifier-generated demonstrations close the gap to the ceiling")
     ap.add_argument("--warmup_epochs", type=int, default=1)
     ap.add_argument("--warmup_smoothing", type=float, default=0.0, help="label smoothing in the warm-up, so RL still has a spread to sample")
+    ap.add_argument("--shaping", type=float, default=0.0, help="gamma for dense potential-based shaping (gamma*V(s') - V(s)) from the env's verifier value; 0 disables")
+    ap.add_argument("--belief_kl", type=float, default=0.0, help="weight of KL(posterior || policy) over the answer actions at answer steps — supervises belief against the env's true posterior; 0 disables")
     ap.add_argument("--replay", default="", help="JSONL of labelled requests (kev.data.load_records) replayed with the SFT loss")
     ap.add_argument("--replay_w", type=float, default=0.5)
     ap.add_argument("--replay_batch", type=int, default=8, help="replay records per iteration")
@@ -102,23 +112,47 @@ class Reference:
             for p, w in zip(params, current): p.copy_(w)
 
 
+def _verifier_value(ep):
+    """The env's exact expected return from the current state (Sources._value), or None where the env has no verifier.
+    _value is a full recursion over the remaining sources and runs twice per step; cached per episode on the object."""
+    value = getattr(ep, "_value", None)
+    if value is None: return None
+    key = frozenset(ep.asked)
+    cache = getattr(ep, "_vcache", None)
+    if cache is None: cache = ep._vcache = {}
+    if key not in cache: cache[key] = value({k: ep.sources[k] for k in ep.asked})[0]
+    return cache[key]
+
+
 @torch.no_grad()
-def rollout(policy, ref, tok, episodes, tau, rng, greedy=False, microbatch=8, autocast=contextlib.nullcontext()):
-    """Run every episode to its end. -> per episode a list of steps {"enc", "action", "ref", "p"} (ref: the Reference's
-    log-probabilities at tau; p: the policy's probabilities the action was drawn from)."""
+def rollout(policy, ref, tok, episodes, tau, rng, greedy=False, microbatch=8, autocast=contextlib.nullcontext(), shaping=0.0):
+    """Run every episode to its end. -> (per episode a list of steps {"enc", "action", "ref", "p", "belief"?},
+    per episode the accumulated shaping bonus gamma*V(s') - V(s))."""
     policy.eval()
     trajs = [[] for _ in episodes]
+    shape_bonus = [0.0] * len(episodes)
     while active := [i for i, ep in enumerate(episodes) if not ep.done]:
         steps = [step_record(episodes[i]) for i in active]
         encs = [policy.encode(tok, rec, strict=True) for rec, _ in steps]
         zs = logits_of(policy, encs, microbatch, autocast)
         zr = ref.logits(encs, microbatch, autocast) if ref is not None else [None] * len(encs)
         for i, (_, keys), enc, z, r in zip(active, steps, encs, zs, zr):
+            ep = episodes[i]
+            v_before = _verifier_value(ep) if shaping else None
             p = F.softmax(z / tau, -1).cpu()
             a = int(p.argmax()) if greedy else rng.choices(range(len(p)), weights=p.tolist())[0]
-            trajs[i].append({"enc": enc, "action": a, "keys": keys, "p": p, "ref": None if r is None else F.log_softmax(r / tau, -1).cpu()})
-            episodes[i].step(keys[a])
-    return trajs
+            # Soft-labels: the env's true posterior over the answer actions at the step the agent answers.
+            belief_vec = None
+            if keys[a].startswith("answer ") and callable(getattr(ep, "posterior", None)):
+                post = ep.posterior()
+                belief_vec = torch.tensor([post.get(k[7:], 0.0) if k.startswith("answer ") else 0.0 for k in keys])
+            trajs[i].append({"enc": enc, "action": a, "keys": keys, "p": p, "belief": belief_vec,
+                             "ref": None if r is None else F.log_softmax(r / tau, -1).cpu()})
+            ep.step(keys[a])
+            if v_before is not None:
+                v_after = 0.0 if ep.done else _verifier_value(ep)
+                shape_bonus[i] += shaping * (v_after or 0.0) - v_before
+    return trajs, shape_bonus
 
 
 def advantages(returns, group):
@@ -130,13 +164,25 @@ def advantages(returns, group):
     return out
 
 
-def policy_loss(z, step, advantage, tau, kl_w):
-    """-A log pi(a) + kl_w KL(pi || pi_sft) for one step, pi = softmax(z / tau). -> (loss, kl, entropy)"""
+def policy_loss(z, step, advantage, tau, kl_w, belief_w=0.0):
+    """-A log pi(a) + kl_w KL(pi || pi_sft) for one step, pi = softmax(z / tau); at answer steps also
+    belief_w KL(posterior || pi) over the answer actions. -> (loss, kl, entropy)"""
     logp = F.log_softmax(z / tau, -1)
     ref = step["ref"].to(z.device)
     kl = (logp.exp() * (logp - ref)).sum()
     entropy = -(logp.exp() * logp).sum()
-    return -advantage * logp[step["action"]] + kl_w * kl, kl, entropy
+    loss = -advantage * logp[step["action"]] + kl_w * kl
+    if belief_w and step.get("belief") is not None:
+        post = step["belief"].to(z.device)
+        mask = post > 0   # the answer actions; 0 elsewhere
+        if mask.any():
+            # The served belief is the confidence renormalised over the answer
+            # actions (eval's answer_conf/belief_error) — the KL supervises that
+            # same distribution, not the full softmax restricted to a subset.
+            lp_ans = logp[mask] - torch.logsumexp(logp[mask], 0)
+            kl_b = (post[mask] * (post[mask].log() - lp_ans)).sum()
+            loss = loss + belief_w * kl_b
+    return loss, kl, entropy
 
 
 def episode_return(ep):
@@ -148,7 +194,7 @@ def evaluate(policy, tok, a, tau, greedy, autocast):
     """Held-out worlds (the eval seed namespace and template). Answer-step confidence is the policy's probability of the
     chosen answer renormalised over the answer actions: how sure Kev is of the value, apart from whether to answer."""
     eps = [ENVS[a.env](s, "eval") for s in range(a.eval_episodes)]
-    trajs = rollout(policy, None, tok, eps, tau, random.Random(a.seed + 1), greedy, a.microbatch, autocast)
+    trajs, _ = rollout(policy, None, tok, eps, tau, random.Random(a.seed + 1), greedy, a.microbatch, autocast)
     conf, ok, ent, belief = [], [], [], []
     for ep, traj in zip(eps, trajs):
         ent += [float(-(s["p"] * s["p"].clamp_min(1e-12).log()).sum()) for s in traj]
@@ -187,13 +233,16 @@ def load_policy(a, dev):
 
 
 def demo_steps(a, tok, policy):
-    """Every step of the env's demo trajectories on --warmup_episodes worlds (seeds from 10^6, apart from RL's) as
-    (encoding, internal record labelled with the demo's action)."""
+    """Every step of the env's --warmup_policy trajectories on --warmup_episodes worlds (seeds from 10^6, apart from
+    RL's) as (encoding, internal record labelled with the teacher's action)."""
     out = []
     for s in range(10**6, 10**6 + a.warmup_episodes):
         ep = ENVS[a.env](s, "train")
+        teacher = getattr(ep, a.warmup_policy, None)
+        if teacher is None:
+            raise ValueError(f"env {a.env!r} has no teacher {a.warmup_policy!r} to warm up from")
         while not ep.done:
-            rec, keys = step_record(ep); action = ep.demo()
+            rec, keys = step_record(ep); action = teacher()
             rec["questions"][0].update(label=keys.index(action), qtype="choice")
             out.append((policy.encode(tok, rec, strict=True), rec)); ep.step(action)
     return out
@@ -246,8 +295,9 @@ def main(argv=None):
     for it in range(1, a.iters + 1):
         seeds = [(it - 1) * a.episodes + k for k in range(a.episodes)]
         eps = [ENVS[a.env](s, "train") for s in seeds for _ in range(a.group)]
-        trajs = rollout(policy, ref, tok, eps, tau, rng, False, a.microbatch, autocast)
-        returns = [episode_return(ep) for ep in eps]
+        trajs, shape_bonus = rollout(policy, ref, tok, eps, tau, rng, False, a.microbatch, autocast, shaping=a.shaping)
+        returns_env = [episode_return(ep) for ep in eps]
+        returns = [r + b for r, b in zip(returns_env, shape_bonus)]
         adv = advantages(returns, a.group)
         steps = [(s, A) for t, A in zip(trajs, adv) for s in t]
         policy.train(); opt.zero_grad()
@@ -257,7 +307,7 @@ def main(argv=None):
             zs = logits_of(policy, [s["enc"] for s, _ in chunk], a.microbatch, autocast)
             loss = 0.0
             for z, (s, A) in zip(zs, chunk):
-                l, kl, h = policy_loss(z, s, A, tau, a.kl_w); loss = loss + l; terms["kl"] += kl.item(); terms["entropy"] += h.item()
+                l, kl, h = policy_loss(z, s, A, tau, a.kl_w, a.belief_kl); loss = loss + l; terms["kl"] += kl.item(); terms["entropy"] += h.item()
             (loss / len(steps)).backward()
         if replay:
             batch = rng.sample(replay, min(a.replay_batch, len(replay))); replayed = len(batch)
@@ -269,13 +319,13 @@ def main(argv=None):
         norm = float(torch.nn.utils.clip_grad_norm_(policy.trainable_parameters(), MAX_GRAD_NORM))
         opt.step()
         outcomes = Counter(ep.outcome for ep in eps)
-        log.append({"iter": it, "return": statistics.fmean(returns), "steps": len(steps), "kl": terms["kl"] / len(steps), "entropy": terms["entropy"] / len(steps),
+        log.append({"iter": it, "return": statistics.fmean(returns_env), "shaping": statistics.fmean(shape_bonus), "steps": len(steps), "kl": terms["kl"] / len(steps), "entropy": terms["entropy"] / len(steps),
                     "replay_ce": terms["replay_ce"] / max(replayed, 1), "grad_norm": norm,
                     "outcomes": {k: v / len(eps) for k, v in outcomes.items()}, "seconds": round(time.time() - t0, 1)})
         print(log[-1], flush=True)
         if it % a.eval_every == 0 or it == a.iters: run_eval(it)
         write_json(out / "rl_log.json", log)
-        if not all(math.isfinite(log[-1][k]) for k in ("return", "kl", "entropy")): raise ValueError("non-finite RL statistics")
+        if not all(math.isfinite(log[-1][k]) for k in ("return", "shaping", "kl", "entropy")): raise ValueError("non-finite RL statistics")
 
     policy.lm.save_pretrained(out)
     meta.head = policy.head.state_dict()

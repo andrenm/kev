@@ -10,7 +10,7 @@ http://127.0.0.1:8008, kev.serve's own default), which keeps the batching and th
 kev.serve expects (KEV_API_KEY there); KEV_MCP_TOKEN, when set, makes the MCP endpoint itself require Bearer auth
 (use it with --host 0.0.0.0). KEV_TIMEOUT_S caps each upstream call. Docs: docs/mcp.md.
 """
-import argparse, asyncio, hmac, os, shlex, subprocess, urllib.parse
+import argparse, asyncio, hmac, json, os, subprocess, urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -25,11 +25,11 @@ MODEL = os.environ.get("KEV_MODEL", "kev-latest")
 API_KEY = os.environ.get("KEV_API_KEY")              # Bearer key for kev.serve (its own KEV_API_KEY); unset = open
 MCP_TOKEN = os.environ.get("KEV_MCP_TOKEN")          # when set, the MCP endpoint itself requires Bearer auth
 TIMEOUT = float(os.environ.get("KEV_TIMEOUT_S", "120"))
-# Opt-in local recovery for the d1 on-demand deployment: when inference finds nothing on the loopback
-# upstream, start ../d1/kev_ondemand.py and tell the caller the model is mounting instead of failing opaquely.
-AUTOSTART_D1 = os.environ.get("KEV_AUTOSTART_D1", "").strip().lower() in ("1", "true", "yes", "on")
-AUTOSTART_D1_CMD = os.environ.get("KEV_AUTOSTART_D1_CMD")
-AUTOSTART_D1_CWD = os.environ.get("KEV_AUTOSTART_D1_CWD")
+# ModelDeck-managed autostart: when the loopback upstream is completely absent, ask the local
+# ModelDeck control plane to mount this profile id. ModelDeck owns the spawn, mutexes, cooldowns
+# and visibility; the MCP never materializes an arbitrary command from this setting.
+MODELDECK_AUTOSTART_PROFILE = os.environ.get("KEV_MODELDECK_AUTOSTART_PROFILE", "").strip()
+MODELDECK_CONTROL_FILE = os.environ.get("KEV_MODELDECK_CONTROL_FILE")
 MAX_QUESTIONS = 64                                 # one request should stay inside a single kev.serve batch (MAX_BATCH)
 # Enforcement switch for harnesses that hard-require Kev validation (e.g. Devin lifecycle hooks). The file is the
 # single source of truth — read live on every GET /verifier, so toggling needs no restart and survives them.
@@ -77,7 +77,7 @@ async def _call(method: str, path: str, body: dict | None = None, timeout: float
 
 
 def _loopback_upstream_matches_proxy() -> bool:
-    """Autostart is only safe when the upstream is loopback on the port the proxy will bind."""
+    """Autostart is only safe when the upstream is loopback on the canonical verifier port."""
     try:
         parsed = urllib.parse.urlparse(BASE_URL)
         host = (parsed.hostname or "").lower()
@@ -86,29 +86,6 @@ def _loopback_upstream_matches_proxy() -> bool:
         return False
     expected = int(os.environ.get("KEV_PROXY_PORT", "8008"))
     return host in ("127.0.0.1", "localhost", "::1") and port == expected
-
-
-def _split_command(command: str) -> list[str]:
-    # posix=False preserves Windows path backslashes; it leaves the outer
-    # quotes on tokens, so strip them here.
-    parts = shlex.split(command, posix=False)
-    return [p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in ('"', "'") else p for p in parts]
-
-
-def autostart_spec() -> dict | None:
-    """Command/cwd/log for the proxy to start. The explicit env command wins;
-    in the local JEV layout the default is the sibling ../d1/kev_ondemand.py with its venv."""
-    if not AUTOSTART_D1:
-        return None
-    if AUTOSTART_D1_CMD:
-        return {"cmd": _split_command(AUTOSTART_D1_CMD), "cwd": AUTOSTART_D1_CWD, "log": None}
-    jev = Path(__file__).resolve().parents[2]
-    d1 = jev / "d1"
-    script = d1 / "kev_ondemand.py"
-    python = d1 / ".venv" / "Scripts" / "python.exe" if os.name == "nt" else d1 / ".venv" / "bin" / "python"
-    if not script.exists() or not python.exists():
-        return None
-    return {"cmd": [str(python), str(script)], "cwd": str(d1), "log": str(d1 / "kev_ondemand_autostart.log")}
 
 
 def _serve_cmdline_implies_loading(cmdline: str) -> bool:
@@ -166,32 +143,6 @@ def _serve_processes_starting() -> bool:
     return any(_serve_cmdline_implies_loading(line) for line in lines)
 
 
-def _spawn_autostart(spec: dict) -> str | None:
-    log_handle = None
-    try:
-        stdout = subprocess.DEVNULL
-        if spec.get("log"):
-            log_handle = open(spec["log"], "ab")
-            stdout = log_handle
-        kwargs = {
-            "cwd": spec.get("cwd") or None,
-            "stdin": subprocess.DEVNULL,
-            "stdout": stdout,
-            "stderr": subprocess.STDOUT,
-        }
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        else:
-            kwargs["start_new_session"] = True
-        subprocess.Popen(spec["cmd"], **kwargs)
-        return None
-    except OSError as e:
-        return str(e)
-    finally:
-        if log_handle is not None:
-            log_handle.close()
-
-
 def _ondemand_backend(data: Any) -> str | None:
     if isinstance(data, dict) and isinstance(data.get("ondemand"), dict):
         backend = data["ondemand"].get("backend")
@@ -199,18 +150,102 @@ def _ondemand_backend(data: Any) -> str | None:
     return None
 
 
-def _mount_pending(backend: str, autostarted: bool) -> dict:
-    return {
+def _mount_pending(backend: str, autostarted: bool, profile: str | None = None,
+                   subject: str | None = None) -> dict:
+    if profile is not None and subject is None:
+        subject = f"ModelDeck is mounting {profile}"
+    if subject is None:
+        subject = "a verifier backend is starting"
+    error = (f"kev verifier is not mounted yet; {subject}. "
+             "This verification was not run; retry in about 10 seconds.")
+    model = profile or "kev-latest"
+    result = {
         "ok": False,
-        "error": ("kev verifier is not mounted yet; the d1-2B on-demand mount is in progress. "
-                  "The model is loading and should be available in about 30-60 seconds. "
-                  "This verification was not run; retry in about 10 seconds."),
+        "error": error,
         "mount_pending": True,
         "backend": backend,
-        "model": "d1-2b",
+        "model": model,
         "retry_after_s": 10,
         "autostarted": autostarted,
     }
+    if profile is not None:
+        result["profile"] = profile
+    return result
+
+
+def _default_modeldeck_control_file() -> Path:
+    if os.name == "nt":
+        root = os.environ.get("LOCALAPPDATA")
+        base = Path(root) if root else Path.home() / "AppData" / "Local"
+        return base / "ModelDeck" / "router-control.json"
+    return Path.home() / ".local" / "share" / "ModelDeck" / "router-control.json"
+
+
+def _load_modeldeck_control() -> dict:
+    path = Path(MODELDECK_CONTROL_FILE) if MODELDECK_CONTROL_FILE else _default_modeldeck_control_file()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as e:
+        raise ValueError(f"control file not found at {path}; start ModelDeck first") from e
+    except (OSError, json.JSONDecodeError) as e:
+        raise ValueError(f"control file at {path} is unreadable or invalid") from e
+    if not isinstance(data, dict):
+        raise ValueError(f"control file at {path} is not a JSON object")
+    port, token = data.get("port"), data.get("token")
+    if not isinstance(port, int) or not 1 <= port <= 65535 or not isinstance(token, str) or not token:
+        raise ValueError(f"control file at {path} lacks a valid port/token")
+    return {"port": port, "token": token}
+
+
+async def _post_control_json(url: str, body: dict, token: str):
+    async with httpx.AsyncClient(timeout=5) as control_client:
+        return await control_client.post(url, json=body, headers={"x-modeldeck-router-token": token})
+
+
+def _response_payload(response) -> dict:
+    try:
+        payload = response.json()
+    except ValueError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+async def _request_modeldeck_mount(profile: str) -> dict:
+    try:
+        control = await asyncio.to_thread(_load_modeldeck_control)
+    except ValueError as e:
+        return {"ok": False, "error": f"kev server is not reachable and ModelDeck autostart is unavailable: {e}"}
+
+    url = f"http://127.0.0.1:{control['port']}/router/v1/mount"
+    try:
+        response = await _post_control_json(url, {"profileId": profile}, control["token"])
+    except httpx.HTTPError as e:
+        return {"ok": False, "error": ("kev server is not reachable and the ModelDeck control plane did not respond "
+                                      f"({e.__class__.__name__}); start ModelDeck or disable MCP autostart")}
+
+    payload = _response_payload(response)
+    reason = payload.get("reason") or payload.get("error") or getattr(response, "text", "")[:200]
+    if response.status_code != 200:
+        detail = f": {reason}" if reason else ""
+        return {"ok": False, "error": f"ModelDeck rejected the autostart mount of {profile}{detail}"}
+
+    decision = payload.get("decision")
+    if decision in ("loading", "ready", "cooldown"):
+        return {"ok": True, "decision": decision, "state": payload.get("state"), "reason": reason}
+    detail = f" ({decision}: {reason})" if reason else (f" ({decision})" if decision else "")
+    return {"ok": False, "error": f"ModelDeck could not mount {profile}{detail}"}
+
+
+def _looks_like_kev_models(data) -> bool:
+    if not isinstance(data, dict):
+        return False
+    if isinstance(data.get("ondemand"), dict):
+        return True
+    models = data.get("models")
+    return isinstance(models, list) and any(
+        isinstance(model, dict) and ("run" in model or "base" in model)
+        for model in models
+    )
 
 
 async def _wake_cold_backend():
@@ -219,40 +254,35 @@ async def _wake_cold_backend():
     await _call("POST", "/ondemand/wake", {}, timeout=3)
 
 
-async def _wake_when_listening():
-    for _ in range(20):
-        probe = await _call("GET", "/healthz", timeout=2)
-        if probe["ok"]:
-            await _wake_cold_backend()
-            return
-        await asyncio.sleep(0.25)
-
-
 async def _autostart_pending() -> dict | None:
     """None = proceed with normal inference; dict = immediate pending response."""
-    if not AUTOSTART_D1 or not _loopback_upstream_matches_proxy():
+    modeldeck_profile = MODELDECK_AUTOSTART_PROFILE
+    if not modeldeck_profile or not _loopback_upstream_matches_proxy():
         return None
     probe = await _call("GET", "/v1/models", timeout=2)
     if probe["ok"]:
+        if not _looks_like_kev_models(probe["data"]):
+            return {"ok": False, "error": ("the loopback upstream responded but does not look like a kev verifier; "
+                                          "refusing to mount over it")}
         backend = _ondemand_backend(probe["data"])
         if backend not in ("cold", "starting", "failed"):
             return None
         if backend in ("cold", "failed"):
             await _wake_cold_backend()
             backend = "starting"
-        return _mount_pending(backend, autostarted=False)
+        return _mount_pending(backend, autostarted=False, subject="a verifier backend is starting")
     if "not reachable" not in probe.get("error", ""):
         return None
     if await asyncio.to_thread(_serve_processes_starting):
-        return _mount_pending("starting", autostarted=False)
-    spec = autostart_spec()
-    if spec is None:
-        return None
-    error = await asyncio.to_thread(_spawn_autostart, spec)
-    if error is not None:
-        return {"ok": False, "error": f"kev server is not reachable and d1 autostart failed: {error}"}
-    await _wake_when_listening()
-    return _mount_pending("starting", autostarted=True)
+        return _mount_pending("starting", autostarted=False, subject="a verifier process is starting")
+    mount = await _request_modeldeck_mount(modeldeck_profile)
+    if not mount["ok"]:
+        return mount
+    pending = _mount_pending("starting", autostarted=True, profile=modeldeck_profile)
+    pending["modeldeck_decision"] = mount.get("decision")
+    if mount.get("reason"):
+        pending["modeldeck_reason"] = mount["reason"]
+    return pending
 
 
 async def _systemone(state: Any, questions: dict[str, Any]) -> dict:
@@ -357,7 +387,8 @@ def verifier_enabled() -> bool:
 @mcp.custom_route("/healthz", methods=["GET"], include_in_schema=False)
 async def healthz(request: Request):
     """Liveness for monitoring and autostart scripts; reports the configured upstream, not its reachability."""
-    return JSONResponse({"ok": True, "kev_base_url": BASE_URL})
+    return JSONResponse({"ok": True, "kev_base_url": BASE_URL,
+                         "modeldeck_autostart_profile": MODELDECK_AUTOSTART_PROFILE or None})
 
 
 @mcp.custom_route("/verifier", methods=["GET"], include_in_schema=False)

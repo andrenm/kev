@@ -24,6 +24,7 @@ from pathlib import Path
 
 import torch
 
+from .device import block_triton_kernels
 from .model import DecisionModel, is_hybrid, load_tokenizer, pad_id
 
 HUB_ID = re.compile(r"[\w.-]+/[\w.-]+(@[\w.-]+)?")
@@ -242,6 +243,7 @@ class Checkpoint:
         return m
 
     def _load_torch(self, tok, device, opts):
+        if str(device) == "cpu": block_triton_kernels()   # no Triton backend: transformers keeps its PyTorch kernel fallbacks (fla's Gated Delta Rule would crash on the first pass)
         m, merged = self._full_torch(tok, device, opts) if self.full else self._adapted_torch(tok, device, opts)
         serving = str(device).startswith("cuda") and m.hybrid
         if opts.fused and serving and merged:   # fused projections need plain (merged or full) weights

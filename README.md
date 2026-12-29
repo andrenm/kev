@@ -126,6 +126,20 @@ print(response.choices["tone"].choice)
 print(response.scores["urgency"].score)
 ```
 
+### Use It From An LLM Chat (MCP)
+
+`kev.mcp_server` wraps a running Kev server in a Streamable HTTP MCP endpoint, so any MCP client on the machine —
+Cascade/Windsurf, Cursor, Claude Desktop, VS Code Copilot — can call Kev as a verifier: pass it code or evidence
+plus claims and get calibrated probabilities back.
+
+```bash
+uv sync --extra serve --extra mcp
+uv run --extra serve --extra mcp python -m kev.mcp_server --port 8009   # http://127.0.0.1:8009/mcp
+```
+
+Tools: `kev_verify` (batch yes/no claims over a context), `kev_choose`, `kev_score`, `kev_ask` (raw passthrough),
+`kev_status`. Per-client config snippets and autostart notes: [docs/mcp.md](docs/mcp.md).
+
 ## Fine-Tune on Your Own Data
 
 The released models were trained on public datasets and generated policy examples. If your questions look different, like your own routing categories, your own escalation rules or another language, a short fine-tune usually helps more than any prompt change. It also fits the temperature to your data, so the confidence you set thresholds on is measured on your own labels.

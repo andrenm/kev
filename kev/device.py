@@ -1,9 +1,24 @@
 """The accelerator this process uses: cuda, then mps, then cpu."""
+import sys
+
 import torch
 
 
 def default_device():
-    return "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+    # is_available() can be true with every device hidden (CUDA_VISIBLE_DEVICES="" on builds whose driver still
+    # loads): device_count() is the count that decides whether a "cuda" pick can actually run.
+    if torch.cuda.is_available() and torch.cuda.device_count() > 0: return "cuda"
+    if torch.backends.mps.is_available(): return "mps"
+    return "cpu"
+
+
+def block_triton_kernels():
+    """Make `import fla` fail so transformers' hub-kernel decorators keep their PyTorch reference implementations.
+    Triton has no CPU backend, and the decorators resolve the package once, when the backbone's modeling module is
+    imported — so this must run before Checkpoint.load on a device without Triton. fla-less installs already take
+    this path; CUDA keeps the package for fused_qwen35 and the hub kernels. Process-wide and fixed at decoration
+    time: a process that already imported the modeling module keeps the resolution it got."""
+    sys.modules["fla"] = None
 
 
 def sync(device):
