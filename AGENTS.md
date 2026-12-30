@@ -470,3 +470,11 @@ runs / the endpoint / the volumes. Tests: `tests/test_skill_scripts.py`.
   researcher can follow. Numbers carry their provenance (checkpoint, suite + partition, n, report path); the decision rule is written before the result. A list
   of files changed is the diff again, not a description. Length follows novelty: one sentence for a one-line fix, headings for a new loss or serving path.
   The title becomes the squash commit subject. The `kev-pr-description` skill has the reference PRs and a weak/strong pair.
+
+## Agent workflow
+
+For work on the `andrenm/kev` fork only, follow the shared agent workflow configured in the local agent workspace. Keep fork workflow changes on the fork; do not publish them upstream.
+
+Validate locally before opening a pull request. Mark a delivery Done only after
+review, merge to the default branch, and post-merge verification. Keep existing
+repository-specific checks and approval requirements.
