@@ -318,6 +318,117 @@ def test_out_of_memory_drops_the_prefix_cache_and_retries_once():
     assert out_of_memory(RuntimeError("MPS backend out of memory (MPS allocated: 1 GB)")) and not out_of_memory(RuntimeError("shape mismatch"))
 
 
+def test_serve_telemetry_counters_snapshot_per_batch():
+    """kev.serve.Server telemetry: each finished batch publishes (input_tokens_total, latency_ms_total) as ONE tuple, so a
+    monitor never reads a torn pair; a held multi-request batch reports in_progress == its size while it runs and counts
+    its model time once (not per request), and a failed batch leaves the totals and in_progress untouched (PR #328)."""
+    import threading, time
+    from types import SimpleNamespace
+    from kev.serve import Server
+
+    enc = lambda ids, n_state: {"ids": list(ids) + [0] * n_state, "seg": [0] * n_state + [1] * len(ids)}
+
+    class Model:
+        prefix_min_tokens, backend, dtype = 1 << 30, "stub", "stub"   # never cache: every batch is a miss
+        head = SimpleNamespace(temperature=1.0)
+        graphs = None
+        def __init__(self): self.gate, self.entered, self.fail, self.calls = threading.Event(), threading.Event(), None, 0
+        def encode(self, tok, rec, **kw): return rec
+        def probs_batch(self, encs, cached, keep):
+            if self.fail: raise self.fail
+            self.calls += 1
+            if self.calls == 1:
+                self.entered.set(); self.gate.wait(5); self.entered.clear()
+            return [[torch.tensor([0.5, 0.5])] for _ in encs], [None] * len(encs)
+
+    model = Model()
+    s = Server(SimpleNamespace(release_date=lambda: "2026-01-01"), None, model, "cpu")
+    samples, stop = [], threading.Event()
+
+    def read():
+        while not stop.is_set(): samples.append(s.stats_snapshot)
+
+    reader = threading.Thread(target=read, daemon=True); reader.start()
+    try:
+        # a held two-request batch: in_progress is the batch size while the pass runs, its time counts once
+        model.gate.clear()
+        def run1():
+            with s.lock: s._run([enc([1, 2, 3], 2), enc([4, 5], 1)])
+        r1 = threading.Thread(target=run1); r1.start()
+        assert model.entered.wait(2), "the batch's pass did not start"
+        assert s.in_progress == 2
+        time.sleep(0.3); model.gate.set(); r1.join()
+        assert (s.batches, s.batched_requests, s.in_progress) == (1, 2, 0)
+        tokens, latency = s.stats_snapshot
+        assert tokens == 8 and 200 < latency < 550, s.stats_snapshot   # one pass's time, not one per request
+
+        # later batches while a reader samples: every distinct snapshot changes both fields together
+        def run23():
+            with s.lock: s._run([enc([6, 7, 8, 9], 1)])
+            with s.lock: s._run([enc([10], 3), enc([11, 12], 0)])
+        r23 = threading.Thread(target=run23); r23.start(); r23.join()
+        stop.set(); reader.join()
+        assert s.stats_snapshot[0] == 19 and s.batches == 3
+        prev = None
+        for snap in samples:
+            if prev is not None and snap != prev:
+                assert (snap[0] != prev[0]) == (snap[1] != prev[1]), f"torn snapshot {prev} -> {snap}"
+            prev = snap
+
+        # a failed batch publishes nothing and leaves in_progress at 0
+        before, batches_before = s.stats_snapshot, s.batches
+        model.fail = RuntimeError("boom")
+        with pytest.raises(RuntimeError): s._run([enc([20], 1)])
+        assert s.stats_snapshot == before and s.batches == batches_before and s.in_progress == 0
+    finally:
+        model.gate.set(); stop.set(); s.close()
+
+
+def test_models_endpoint_reports_telemetry_snapshot(monkeypatch):
+    """GET /v1/models exposes the counters as one snapshot per finished batch: a held two-request batch shows
+    in_progress == 2 with the totals still at their last published values, and both model aliases report the same
+    numbers after it finishes (PR #328)."""
+    import threading, time
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    from kev import serve
+    from kev.serve import Server
+
+    enc = lambda ids, n_state: {"ids": list(ids) + [0] * n_state, "seg": [0] * n_state + [1] * len(ids)}
+
+    class Model:
+        prefix_min_tokens, backend, dtype = 1 << 30, "stub", "stub"
+        head = SimpleNamespace(temperature=1.0)
+        graphs = None
+        def __init__(self): self.gate, self.entered = threading.Event(), threading.Event()
+        def encode(self, tok, rec, **kw): return rec
+        def probs_batch(self, encs, cached, keep):
+            self.entered.set(); self.gate.wait(5); self.entered.clear()
+            return [[torch.tensor([0.5, 0.5])] for _ in encs], [None] * len(encs)
+
+    model = Model()
+    ckpt = SimpleNamespace(release_date=lambda: "2026-01-01", requested="stub-run", meta=SimpleNamespace(base="stub-base", lora=0))
+    s = Server(ckpt, None, model, "cpu")
+    monkeypatch.setattr(serve, "server", lambda: s)
+    try:
+        with TestClient(serve.app) as client:
+            batches = lambda: client.get("/v1/models").json()["models"][0]["batches"]
+            assert batches()["input_tokens_total"] == 0 and batches()["in_progress"] == 0
+            model.gate.clear()
+            runner = threading.Thread(target=lambda: s._run([enc([1, 2, 3], 2), enc([4, 5], 1)]))
+            runner.start()
+            assert model.entered.wait(2)
+            mid = batches()
+            assert mid["in_progress"] == 2 and mid["input_tokens_total"] == 0 and mid["latency_ms_total"] == 0.0
+            time.sleep(0.2); model.gate.set(); runner.join()
+            done = batches()
+            assert done["in_progress"] == 0 and done["input_tokens_total"] == 8 and done["latency_ms_total"] > 0
+            models = client.get("/v1/models").json()["models"]
+            assert all(m["batches"] == models[0]["batches"] for m in models), "both aliases must report the same counters"
+    finally:
+        model.gate.set(); s.close()
+
+
 def test_graph_buckets_and_length_groups():
     """kev.cuda_graphs pads batched passes: counts to count_bucket (under half extra), token lengths to bucket (under a
     quarter), and length_groups computes the fewest tokens: a pass under PASS_TOKENS stays whole, one long item does not

@@ -79,8 +79,7 @@ class Server:
     lock: threading.Lock = field(default_factory=threading.Lock)
     batches: int = 0
     batched_requests: int = 0
-    stats_input_tokens: int = 0      # Σ billed record tokens (enc["ids"]) over every request that ran — on a prefix-cache hit the state is not re-prefilled, so this is served-token throughput, not GPU prefill
-    stats_latency_ms: float = 0.0    # Σ batch model time in ms, unrounded, once per batch — the prefill-time total a tok/s reader needs
+    stats_snapshot: tuple = (0, 0.0) # (input_tokens_total, latency_ms_total), swapped as one tuple per finished batch so a reader never sees a torn pair (PR #328 review). Tokens = Σ billed record tokens (enc["ids"]) over every request that ran — on a prefix-cache hit the state is not re-prefilled, so tokens/ms is served-token throughput per ms of successful batch time, not GPU prefill or end-to-end latency. Per process: both model aliases report the same values.
     in_progress: int = 0             # requests in the batch the model thread is running; 0 while idle
     release_date: str = field(default="")   # for the TypeSafe model card; resolved once (may ask the Hub)
 
@@ -148,7 +147,7 @@ class Server:
         thread runs it (0 between batches): a monitor's busy signal, reset even when the pass raises."""
         self.in_progress = len(encs)
         try:
-            sync(self.device); t = time.time()
+            sync(self.device); t = time.perf_counter()
             for retry in (False, True):
                 keys, cached, keep = self.prefix_cache.plan(encs)
                 try: ps, prefixes = self.model.probs_batch(encs, cached, keep); break
@@ -156,10 +155,11 @@ class Server:
                     if retry or not self.prefix_cache.entries or not out_of_memory(e): raise
                 cached = None; self.prefix_cache.clear(); self.prefix_cache.oom_retries += 1   # after the except: its traceback holds the failed pass's tensors
                 empty_cache(self.device)
-            sync(self.device); ms = (time.time() - t) * 1000; dt = round(ms, 1)
+            sync(self.device); ms = (time.perf_counter() - t) * 1000; dt = round(ms, 1)
             self.prefix_cache.store(keys, cached, prefixes)
             self.batches += 1; self.batched_requests += len(encs)
-            self.stats_input_tokens += sum(len(enc["ids"]) for enc in encs); self.stats_latency_ms += ms
+            tokens, latency = self.stats_snapshot
+            self.stats_snapshot = (tokens + sum(len(enc["ids"]) for enc in encs), latency + ms)
             return [([q.tolist() for q in p], {"tokens": len(enc["ids"]), "state_tokens": enc["seg"].count(0), "latency_ms": dt, "prefix_cache_hit": c is not None})
                     for enc, p, c in zip(encs, ps, cached)]
         finally:
@@ -258,9 +258,12 @@ def models():
     """One TypeSafe model card (name, description, release_date) per accepted model name, plus the Kev serving details
     a client may ignore: the run, the base, the device, the backend and precision, the temperature, prefix-cache stats,
     and the cumulative telemetry counters a passive monitor diffs (input tokens, batch model time, requests in flight)
-    inside batches."""
+    inside batches. The counters are per process and both model aliases report the same values; input_tokens_total /
+    latency_ms_total is served tokens per ms of successful batch time (one snapshot per finished batch), not GPU
+    prefill or end-to-end throughput."""
     s = server()
     ck, meta = s.checkpoint, s.checkpoint.meta
+    tokens_total, latency_total = s.stats_snapshot
     card = {"description": f"Kev pointer head on {meta.base}, serving {ck.requested} at temperature {s.model.head.temperature:.2f}",
             "release_date": s.release_date,
             "run": ck.requested, "base": meta.base, "lora": meta.lora, "device": s.device, "backend": s.model.backend, "dtype": s.model.dtype,
@@ -269,7 +272,7 @@ def models():
             "prefix_cache": {"size": s.prefix_cache.size, "min_state_tokens": s.prefix_cache.min_tokens, "hits": s.prefix_cache.hits,
                              "misses": s.prefix_cache.misses, "cached_states": len(s.prefix_cache.entries), "oom_retries": s.prefix_cache.oom_retries},
             "batches": {"count": s.batches, "requests": s.batched_requests, "queued": s.queue.qsize(),
-                        "input_tokens_total": s.stats_input_tokens, "latency_ms_total": round(s.stats_latency_ms, 1), "in_progress": s.in_progress}}
+                        "input_tokens_total": tokens_total, "latency_ms_total": round(latency_total, 1), "in_progress": s.in_progress}}
     return {"models": [{"name": name, **card} for name in MODEL_NAMES]}
 
 
