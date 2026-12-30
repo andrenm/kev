@@ -12,6 +12,7 @@ KEV_TRUNCATE_STATES=1 reads its first SERVE_MAX_STATE tokens instead, and then e
 and precision follow LoadOptions (KEV_BACKEND, KEV_DTYPE, ...): on Apple Silicon a hybrid checkpoint runs on MLX
 by default, without a torch MPS probe, elsewhere on torch in bf16.
 """
+# publish-check: test commit for the fork-only PR flow (no behavior change)
 import argparse, asyncio, atexit, hmac, os, queue, random, sys, threading, time, traceback, uuid
 from concurrent.futures import Future
 import torch
