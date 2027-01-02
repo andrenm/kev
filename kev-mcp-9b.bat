@@ -13,11 +13,6 @@ setlocal
 cd /d "%~dp0"
 set "KEV_RUN=jaredpalmer/kev-9b"
 
-REM --- 0) limpeza: d1_serve orfao na :8010 ----------------------
-REM A :8010 foi o porto experimental do d1; o desenho atual e :8008.
-REM Um d1_serve antigo no ar so gasta VRAM — encerra se for nosso.
-for /f "tokens=5" %%P in ('netstat -ano ^| findstr /c:":8010 " ^| findstr LISTENING') do powershell -NoProfile -Command "$p = Get-CimInstance Win32_Process -Filter 'ProcessId=%%P'; if ($p -and $p.CommandLine -match 'd1_serve') { Stop-Process -Id %%P -Force }" >nul 2>&1
-
 REM --- 1) kev.serve :8008 (Kev-9B, GPU) -----------------------
 REM KEV_FUSED=0: kernels fused foram ~300x mais lentos no Windows.
 REM KEV_CUDA_GRAPHS=0: captura de CUDA graph crashava o processo
@@ -54,7 +49,7 @@ REM Porta livre mas processo kev.serve vivo = modelo ainda carregando (a porta
 REM so abre no fim do load). O netstat acima nao enxerga essa janela e um
 REM segundo start duplicaria ~21GB de VRAM na GPU — checa o processo.
 :check_loading
-powershell -NoProfile -Command "if (Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -match 'kev\.serve|d1_serve' }) { exit 1 } else { exit 0 }" >nul 2>&1
+powershell -NoProfile -Command "if (Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | Where-Object { $_.CommandLine -match 'kev\.serve|mobius_serve' }) { exit 1 } else { exit 0 }" >nul 2>&1
 if not errorlevel 1 goto :start_serve
 echo [1/2] um serve ja esta rodando ^(porta ainda nao abriu - modelo carregando?^) - pulando start
 echo        Se estiver travado, mate o processo e rode este bat de novo.

@@ -89,12 +89,12 @@ def _loopback_upstream_matches_proxy() -> bool:
 
 
 def _serve_cmdline_implies_loading(cmdline: str) -> bool:
-    """Avoid duplicating GPU load when a direct serve is already loading with
-    its port still closed. The proxy's internal backend on :8011 does not count."""
+    """Avoid duplicating GPU load when a verifier serve is already loading with
+    its port still closed. Only serves aimed at the canonical port count."""
     c = cmdline.lower()
-    if "kev_ondemand" in c or "kev.serve" in c:
+    if "kev.serve" in c:
         return True
-    if "d1_serve" not in c:
+    if "mobius_serve" not in c:
         return False
     expected = os.environ.get("KEV_PROXY_PORT", "8008")
     if "--port=" in c:
@@ -106,7 +106,7 @@ def _serve_cmdline_implies_loading(cmdline: str) -> bool:
             return tokens[tokens.index("--port") + 1] == expected
         except IndexError:
             return True
-    return True  # d1_serve without --port uses the canonical default
+    return True  # mobius_serve without --port uses the canonical default
 
 
 def _scan_serve_command_lines() -> list[str] | None:
@@ -141,13 +141,6 @@ def _serve_processes_starting() -> bool:
     if lines is None:
         return True  # inconclusive scan: do not risk a second GPU load
     return any(_serve_cmdline_implies_loading(line) for line in lines)
-
-
-def _ondemand_backend(data: Any) -> str | None:
-    if isinstance(data, dict) and isinstance(data.get("ondemand"), dict):
-        backend = data["ondemand"].get("backend")
-        return backend if isinstance(backend, str) else None
-    return None
 
 
 def _mount_pending(backend: str, autostarted: bool, profile: str | None = None,
@@ -239,19 +232,11 @@ async def _request_modeldeck_mount(profile: str) -> dict:
 def _looks_like_kev_models(data) -> bool:
     if not isinstance(data, dict):
         return False
-    if isinstance(data.get("ondemand"), dict):
-        return True
     models = data.get("models")
     return isinstance(models, list) and any(
         isinstance(model, dict) and ("run" in model or "base" in model)
         for model in models
     )
-
-
-async def _wake_cold_backend():
-    # Deliberately short timeout: old proxies without /ondemand/wake block in
-    # the cold start, but the request still reaches them — the MCP cannot hang with them.
-    await _call("POST", "/ondemand/wake", {}, timeout=3)
 
 
 async def _autostart_pending() -> dict | None:
@@ -264,13 +249,7 @@ async def _autostart_pending() -> dict | None:
         if not _looks_like_kev_models(probe["data"]):
             return {"ok": False, "error": ("the loopback upstream responded but does not look like a kev verifier; "
                                           "refusing to mount over it")}
-        backend = _ondemand_backend(probe["data"])
-        if backend not in ("cold", "starting", "failed"):
-            return None
-        if backend in ("cold", "failed"):
-            await _wake_cold_backend()
-            backend = "starting"
-        return _mount_pending(backend, autostarted=False, subject="a verifier backend is starting")
+        return None
     if "not reachable" not in probe.get("error", ""):
         return None
     if await asyncio.to_thread(_serve_processes_starting):

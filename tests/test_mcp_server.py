@@ -106,41 +106,6 @@ def test_choose_score_ask_shapes(monkeypatch):
     assert run(mcp_server.kev_ask("ctx", {}))["ok"] is False
 
 
-def test_systemone_cold_ondemand_returns_mount_pending_and_wakes(monkeypatch):
-    calls = []
-    async def fake_call(method, path, body=None, timeout=None):
-        calls.append((method, path))
-        if path == "/v1/models":
-            return {"ok": True, "data": {"models": [], "ondemand": {"backend": "cold"}}}
-        if path == "/ondemand/wake":
-            return {"ok": True, "data": {"ondemand": {"backend": "starting"}}}
-        return {"ok": True, "data": {"answers": {}}}
-    monkeypatch.setattr(mcp_server, "MODELDECK_AUTOSTART_PROFILE", "kev-4b")
-    monkeypatch.setattr(mcp_server, "_call", fake_call)
-
-    r = run(mcp_server._systemone("ctx", {"q": {"type": "noul"}}))
-
-    assert r["ok"] is False and r["mount_pending"] is True and r["backend"] == "starting"
-    assert "not mounted yet" in r["error"] and "retry in about 10 seconds" in r["error"]
-    assert ("POST", "/ondemand/wake") in calls
-    assert ("POST", "/v1/systemone") not in calls
-
-
-def test_systemone_starting_ondemand_returns_pending_without_second_wake(monkeypatch):
-    calls = []
-    async def fake_call(method, path, body=None, timeout=None):
-        calls.append((method, path))
-        if path == "/v1/models":
-            return {"ok": True, "data": {"ondemand": {"backend": "starting"}}}
-        return {"ok": True, "data": {"answers": {}}}
-    monkeypatch.setattr(mcp_server, "MODELDECK_AUTOSTART_PROFILE", "kev-4b")
-    monkeypatch.setattr(mcp_server, "_call", fake_call)
-
-    r = run(mcp_server._systemone("ctx", {"q": {"type": "noul"}}))
-
-    assert r["mount_pending"] is True and r["backend"] == "starting"
-    assert ("POST", "/ondemand/wake") not in calls
-    assert ("POST", "/v1/systemone") not in calls
 
 
 def test_systemone_unreachable_modeldeck_mounts_selected_profile(monkeypatch):
@@ -289,10 +254,10 @@ def test_systemone_unreachable_without_optin_preserves_plain_upstream_error(monk
 
 def test_serve_cmdline_detection_distinguishes_direct_load_from_proxy_backend(monkeypatch):
     monkeypatch.setenv("KEV_PROXY_PORT", "8008")
-    assert mcp_server._serve_cmdline_implies_loading(r"python d1_serve.py --model x --port 8008")
+    assert mcp_server._serve_cmdline_implies_loading(r"python mobius_serve.py --port 8008 --model x")
     assert mcp_server._serve_cmdline_implies_loading(r"python -m kev.serve --run x --port 8008")
-    assert mcp_server._serve_cmdline_implies_loading(r"python kev_ondemand.py")
-    assert not mcp_server._serve_cmdline_implies_loading(r"python d1_serve.py --port 8011")
+    assert mcp_server._serve_cmdline_implies_loading(r"python mobius_serve.py")
+    assert not mcp_server._serve_cmdline_implies_loading(r"python mobius_serve.py --port 18008 --model x")
     assert not mcp_server._serve_cmdline_implies_loading(r"python -m kev.mcp_server --port 8009")
 
 
