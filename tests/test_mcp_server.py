@@ -217,6 +217,48 @@ def test_foreign_json_upstream_is_not_treated_as_verifier(monkeypatch):
     assert ("POST", "/v1/systemone") not in calls
 
 
+def test_llamacpp_decision_backend_is_accepted(monkeypatch):
+    """llama.cpp serve-child (kev GGUF, nemotron) answers /v1/models in OpenAI list
+    shape — the "decisions" output modality is the verifier signal, not run/base."""
+    calls = []
+    async def fake_call(method, path, body=None, timeout=None):
+        calls.append((method, path))
+        if path == "/v1/models":
+            return {"ok": True, "data": {
+                "models": [{"name": "nemotron-3.5-decision-8b", "model": "nemotron-3.5-decision-8b"}],
+                "object": "list",
+                "data": [{"id": "nemotron-3.5-decision-8b", "object": "model",
+                          "architecture": {"input_modalities": ["text"],
+                                           "output_modalities": ["decisions"]}}]}}
+        if path == "/v1/systemone":
+            return {"ok": True, "data": {"model": "nemotron-3.5-decision-8b", "answers": {}}}
+        return {"ok": True, "data": {}}
+    monkeypatch.setattr(mcp_server, "MODELDECK_AUTOSTART_PROFILE", "kev-4b")
+    monkeypatch.setattr(mcp_server, "_call", fake_call)
+
+    r = run(mcp_server._systemone("ctx", {"q": {"type": "noul"}}))
+
+    assert r["ok"] is True and ("POST", "/v1/systemone") in calls
+
+
+def test_openai_list_without_decisions_modality_still_rejected(monkeypatch):
+    """Same OpenAI list envelope but a chat model (no decisions modality) must not pass."""
+    async def fake_call(method, path, body=None, timeout=None):
+        if path == "/v1/models":
+            return {"ok": True, "data": {
+                "object": "list",
+                "data": [{"id": "qwen-chat", "object": "model",
+                          "architecture": {"input_modalities": ["text"],
+                                           "output_modalities": ["text"]}}]}}
+        return {"ok": True, "data": {"answers": {}}}
+    monkeypatch.setattr(mcp_server, "MODELDECK_AUTOSTART_PROFILE", "kev-4b")
+    monkeypatch.setattr(mcp_server, "_call", fake_call)
+
+    r = run(mcp_server._systemone("ctx", {"q": {"type": "noul"}}))
+
+    assert r["ok"] is False and "does not look like a kev verifier" in r["error"]
+
+
 class _ControlResponse:
     def __init__(self, status_code, payload):
         self.status_code = status_code

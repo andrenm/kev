@@ -236,16 +236,37 @@ async def _request_modeldeck_mount(profile: str) -> dict:
     return {"ok": False, "error": f"ModelDeck could not mount {profile}{detail}"}
 
 
+def _is_decision_model_entry(entry) -> bool:
+    """llama.cpp decision servers (serve-child GGUF backends) answer /v1/models in
+    OpenAI list shape; the decision capability shows up as the "decisions" output
+    modality under each entry's architecture."""
+    if not isinstance(entry, dict):
+        return False
+    arch = entry.get("architecture")
+    if not isinstance(arch, dict):
+        return False
+    modalities = arch.get("output_modalities")
+    return isinstance(modalities, list) and any(
+        isinstance(m, str) and m.lower() == "decisions" for m in modalities
+    )
+
+
 def _looks_like_kev_models(data) -> bool:
     if not isinstance(data, dict):
         return False
     if isinstance(data.get("ondemand"), dict):
         return True
     models = data.get("models")
-    return isinstance(models, list) and any(
+    if isinstance(models, list) and any(
         isinstance(model, dict) and ("run" in model or "base" in model)
         for model in models
-    )
+    ):
+        return True
+    for key in ("models", "data"):
+        entries = data.get(key)
+        if isinstance(entries, list) and any(_is_decision_model_entry(e) for e in entries):
+            return True
+    return False
 
 
 async def _wake_cold_backend():
