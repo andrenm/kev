@@ -274,6 +274,77 @@ def test_fused_default_needs_pinned_fla(monkeypatch):
     assert not fused_available()
 
 
+@torch.no_grad()
+def test_fused_decoder_preserves_the_serving_cache(monkeypatch):
+    """The HF text model must pass the same prefix cache through the fused decoder to both mixers."""
+    import inspect, sys
+    from importlib.util import find_spec, module_from_spec
+    from types import MethodType
+    from transformers import DynamicCache, Qwen3_5TextConfig
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextModel
+
+    def rms_norm(x, *args, residual=None, prenorm=False, **kwargs):
+        return (x, residual) if prenorm else x
+
+    with monkeypatch.context() as imports:
+        for module, symbols in {
+            "fla.modules.activations": ("sigmoidglu", "swiglu"),
+            "fla.modules.conv": ("causal_conv1d",),
+            "fla.modules.fused_norm_gate": ("rms_norm_gated",),
+            "fla.modules.layernorm": ("rms_norm",),
+            "fla.ops.gated_delta_rule": ("chunk_gated_delta_rule",),
+        }.items():
+            imports.setitem(sys.modules, module, SimpleNamespace(**dict.fromkeys(symbols)))
+        imports.setattr(sys.modules["fla.modules.layernorm"], "rms_norm", rms_norm)
+        spec = find_spec("kev.fused_qwen35")
+        fused = module_from_spec(spec)
+        spec.loader.exec_module(fused)
+
+    config = Qwen3_5TextConfig(vocab_size=16, hidden_size=16, intermediate_size=32, num_hidden_layers=2,
+                               num_attention_heads=2, num_key_value_heads=1, head_dim=8, linear_num_key_heads=1,
+                               linear_num_value_heads=1, linear_key_head_dim=8, linear_value_head_dim=8,
+                               layer_types=["linear_attention", "full_attention"])
+    model = Qwen3_5TextModel(config).eval()
+    seen = []
+
+    def linear(hidden_states, cache_params=None, **kwargs):
+        assert "cache" not in kwargs
+        seen.append(cache_params)
+        return hidden_states
+
+    def attention(hidden_states, past_key_values=None, **kwargs):
+        assert "cache" not in kwargs
+        seen.append(past_key_values)
+        if past_key_values is not None:
+            kv = hidden_states[:, None, :, :config.head_dim]
+            past_key_values.update(kv, kv, 1)
+        return hidden_states, None
+
+    for layer in model.layers:
+        layer.forward = MethodType(fused.decoder_forward, layer)
+        layer.input_norm_weight = layer.post_norm_weight = None
+        layer.mlp = torch.nn.Identity()
+    model.layers[0].linear_attn.forward = linear
+    model.layers[1].self_attn.forward = attention
+
+    cache = DynamicCache(config=config)
+    key = "cache" if "cache" in inspect.signature(model.forward).parameters else "past_key_values"
+    model(input_ids=torch.tensor([[1, 2, 3]]), use_cache=True, **{key: cache})
+    assert cache.get_seq_length(layer_idx=1) == 3
+    model(input_ids=torch.tensor([[4, 5]]), use_cache=True, **{key: cache})
+    assert cache.get_seq_length(layer_idx=1) == 5
+    assert seen == [cache] * 4
+
+    h = torch.zeros(1, 2, config.hidden_size)
+    for key in ("cache", "past_key_values", None):
+        seen.clear()
+        cache = DynamicCache(config=config) if key else None
+        kwargs = {key: cache} if key else {}
+        for layer in model.layers:
+            layer(h, position_embeddings=(), **kwargs)
+        assert seen == [cache, cache]
+
+
 def test_head_temperature_scales_logits_at_eval_only():
     """The pointer head divides logits by its temperature in eval mode only; argmax is unchanged; training sees T=1."""
     import torch
@@ -478,6 +549,47 @@ def test_rows_hidden_replicates_cache_without_changing_prefix(monkeypatch):
     assert torch.all(kv.keys == 1) and torch.all(kv.values == 2)
     assert torch.all(linear.conv_states[0] == 1) and torch.all(linear.recurrent_states[0] == 3)
     assert linear.has_previous_state[0] and len(cache.layers) == 2
+
+
+def test_fused_shared_prefix_routes_through_prefix_cache_and_blocks_grad(tiny_base, monkeypatch):
+    """On a fused hybrid backbone (kev.fused_qwen35.fuse sets _kev_fused), shared_prefix=True reuses the prefix cache
+    under no_grad instead of calling kev.shared_prefix.branch_hidden, and refuses grad-enabled calls."""
+    import kev.shared_prefix as SP
+    from kev.model import load_tokenizer
+    tok = load_tokenizer(str(tiny_base / "base"))
+    torch.manual_seed(0)
+    model = DecisionModel(str(tiny_base / "base"), tok, "cpu")
+    model.eval()
+    recs = [
+        {"state": "it is charged twice", "questions": [
+            {"instr": "which team", "options": ["billing", "shipping"], "label": 0},
+            {"instr": "refund needed", "options": ["false", "true"], "label": 1},
+        ]},
+        {"state": "angry customer called again about late order", "questions": [
+            {"instr": "sentiment", "options": ["calm", "angry", "happy"], "label": 1},
+            {"instr": "escalate", "options": ["false", "true"], "label": 1},
+        ]},
+    ]
+    encs = [model.encode(tok, r) for r in recs]
+    with torch.no_grad():
+        want = model.forward_rows_batch(encs, shared_prefix=False)
+    model.lm._kev_fused = True
+    monkeypatch.setattr(SP, "branch_hidden", lambda *a, **k: (_ for _ in ()).throw(AssertionError("branch_hidden called on fused backbone")))
+    with torch.no_grad():
+        got_rows = model.forward_rows_batch(encs, shared_prefix=True)
+        got_batch = model.forward_batch(encs, shared_prefix=True)
+        for w_rec, r_rec, b_rec in zip(want, got_rows, got_batch):
+            assert len(w_rec) == len(r_rec) == len(b_rec)
+            for w, r, b in zip(w_rec, r_rec, b_rec):
+                assert torch.allclose(r, w, atol=1e-5) and torch.allclose(b, w, atol=1e-5)
+        _, cache, _ = model.prefix(encs[0])
+        from_logits = [torch.softmax(z, -1).cpu() for z in model.branch_logits_from_prefix(encs[0], cache)]
+        from_probs = model._branch_rows_from_prefix(encs[0], cache)
+        assert all(torch.allclose(a, b, atol=1e-6) for a, b in zip(from_logits, from_probs))
+    with torch.enable_grad():
+        with pytest.raises(RuntimeError, match="no backward pass") as exc:
+            model.forward_rows_batch(encs, shared_prefix=True)
+        assert "LoadOptions(fused=False)" in str(exc.value)
 
 
 def test_bearer_auth_and_request_id(monkeypatch):
@@ -2089,6 +2201,72 @@ def test_shared_prefix_unpadded_states_run_without_a_state_mask(tiny_base, check
     assert any(s[1] == s[2] == 23 + 1 for s in shapes)   # the padded pair's state mask
 
 
+def test_shared_prefix_cache_accessors():
+    """Prefix exposes the transformers 5.24+ linear-attention cache accessors before and after branch gather."""
+    from kev.shared_prefix import Prefix
+    prefix = Prefix()
+    assert not prefix.has_previous_state()
+    assert prefix.get_conv_state(0) is None
+    assert prefix.get_recurrent_state(0) is None
+    assert prefix.get_recurrent_states_to_keep(0) == 0
+    assert prefix.is_recording_past(0) is True
+
+    conv = torch.arange(6, dtype=torch.float32).reshape(2, 1, 3)
+    rec0 = torch.tensor([[1.0], [2.0]])
+    rec1 = torch.tensor([[3.0], [4.0]])
+    prefix.update_conv_state(conv, 0, conv_kernel_size=2)
+    prefix.update_recurrent_state(rec0, 0)
+    prefix.update_recurrent_state(rec1, 0, state_idx=1)
+    assert prefix.has_previous_state()
+    assert torch.equal(prefix.get_conv_state(0), conv[..., -2:])
+    assert torch.equal(prefix.get_recurrent_state(0), rec0)
+    assert torch.equal(prefix.get_recurrent_state(0, state_idx=1), rec1)
+
+    prefix.branch(torch.tensor([1, 1, 0]))
+    assert torch.equal(prefix.get_conv_state(0), conv[[1, 1, 0], :, -2:])
+    assert torch.equal(prefix.get_recurrent_state(0), rec0[[1, 1, 0]])
+    assert torch.equal(prefix.get_recurrent_state(0, state_idx=1), rec1[[1, 1, 0]])
+
+
+@pytest.mark.parametrize("kwarg,fail", [("past_key_values", False), ("cache", False), ("cache", True)])
+def test_shared_prefix_step_dispatches_cache_kwarg_and_restores_checkpointing(kwarg, fail):
+    """_step selects cache vs past_key_values from layer.forward and suppresses nested layer checkpointing."""
+    from kev.shared_prefix import Prefix, _step
+    seen = []
+
+    class PastLayer:
+        gradient_checkpointing = True
+
+        def forward(self, h, position_embeddings=None, attention_mask=None, position_ids=None, past_key_values=None):
+            seen.append((self.gradient_checkpointing, isinstance(past_key_values, Prefix)))
+            return h
+
+    class CacheLayer:
+        gradient_checkpointing = True
+
+        def forward(self, h, position_embeddings=None, attention_mask=None, position_ids=None, cache=None):
+            seen.append((self.gradient_checkpointing, isinstance(cache, Prefix)))
+            if fail and len(seen) == 2:
+                raise RuntimeError("boom")
+            return h
+
+    layer = PastLayer() if kwarg == "past_key_values" else CacheLayer()
+    h_s = torch.ones(1, 2, 3)
+    h_b = torch.ones(1, 1, 3)
+    s_real = torch.ones(1, 2, dtype=torch.bool)
+    args = (layer, h_s, h_b, (None, None), (None, None), (None, None), s_real, torch.tensor([0]))
+    if fail:
+        with pytest.raises(RuntimeError, match="boom"):
+            _step(*args)
+        assert len(seen) == 2
+    else:
+        out_s, out_b = _step(*args)
+        assert torch.equal(out_s, h_s) and torch.equal(out_b, h_b)
+        assert len(seen) == 2
+    assert seen == [(False, True), (False, True)]
+    assert layer.gradient_checkpointing is True
+
+
 def test_local_predictor_scores_long_rows_through_the_shared_prefix(tiny_base, tmp_path, monkeypatch):
     """kev.benchmark's predictor runs a record whose longest row exceeds kev.model.ROW_PASS_TOKENS (a state past 16k
     tokens) on a hybrid torch backbone through the shared prefix (the state once, not once per question): same logits as
@@ -2178,7 +2356,13 @@ def test_benchmark_report_records_the_kernel_environment(tiny_base, tmp_path, mo
     # a package kernel transformers bound is what gets named (json.dumps standing in for fla / causal-conv1d)
     assert P.bound_implementation(use_kernel_func_from_hub_with_fallback("dumps", "json")(lambda obj: None)) == "json.dumps"
     # a reference patched into the module (tests/test_model.py::_exact_kernels) and a rewritten forward (kev.fused_qwen35)
-    monkeypatch.setattr(Q, "causal_conv1d_fn", inspect.unwrap(Q.causal_conv1d_fn))
+    hook = Q.causal_conv1d_fn
+    if isinstance(hook, torch.nn.Module):
+        hook = inspect.getclosurevars(hook.forward).nonlocals["func"]
+    reference = inspect.unwrap(hook)
+    assert inspect.isfunction(reference)
+    assert P.bound_implementation(use_kernel_func_from_hub_with_fallback("causal_conv1d_fn", "json")(reference)) == f"{Q.__name__}.causal_conv1d_fn"
+    monkeypatch.setattr(Q, "causal_conv1d_fn", reference)
     def deltanet_forward(self, *a, **k): pass
     layer = next(m for m in models[0].lm.modules() if isinstance(m, Q.Qwen3_5GatedDeltaNet))
     layer.forward = types.MethodType(deltanet_forward, layer)
