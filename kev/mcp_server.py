@@ -323,7 +323,7 @@ async def kev_verify(context: Any, claims: list[str], threshold: float = 0.5,
                for i, claim in enumerate(claims)]
     return {"ok": True, "model": r["data"]["model"], "served_model": r["data"].get("served_model"),
             "threshold": threshold, "all_passed": all(x["verdict"] == "true" for x in results), "claims": results,
-            "latency_ms": r["data"]["latency_ms"]}
+            "latency_ms": r["data"].get("latency_ms")}
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -337,7 +337,7 @@ async def kev_choose(context: Any, instructions: Any, options: dict[str, Any]) -
     a = r["data"]["answers"]["q"]
     return {"ok": True, "model": r["data"]["model"], "served_model": r["data"].get("served_model"),
             "choice": a["choice"], "confidence": a["confidence"],
-            "probabilities": a["probabilities"], "latency_ms": r["data"]["latency_ms"]}
+            "probabilities": a["probabilities"], "latency_ms": r["data"].get("latency_ms")}
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -351,7 +351,7 @@ async def kev_score(context: Any, instructions: Any, levels: list[Any]) -> dict:
     a = r["data"]["answers"]["q"]
     return {"ok": True, "model": r["data"]["model"], "served_model": r["data"].get("served_model"),
             "score": a["score"], "confidence": a["confidence"],
-            "probabilities": a["probabilities"], "legend": a["legend"], "latency_ms": r["data"]["latency_ms"]}
+            "probabilities": a["probabilities"], "legend": a["legend"], "latency_ms": r["data"].get("latency_ms")}
 
 
 @mcp.tool(annotations=READ_ONLY)
